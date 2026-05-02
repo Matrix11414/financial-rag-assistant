@@ -101,14 +101,14 @@ class ReportLinker:
                 if isinstance(node, exp.Insert):
                     table_node = node.this
                     if isinstance(table_node, exp.Table):
-                        table_sql = table_node.sql(dialect="doris")
-                        if table_sql:
-                            tables.append(table_sql)
+                        table_name = table_node.name
+                        if table_name:
+                            tables.append(table_name)
                 elif isinstance(node, exp.Select):
                     for table_node in node.find_all(exp.Table):
-                        table_sql = table_node.sql(dialect="doris")
-                        if table_sql:
-                            tables.append(table_sql)
+                        table_name = table_node.name
+                        if table_name:
+                            tables.append(table_name)
         except Exception:
             from_matches = re.finditer(r'FROM\s+([^\s\(;,\)]+)', sql_text, re.IGNORECASE)
             for m in from_matches:

@@ -145,3 +145,45 @@ class ExtractedSQLResult(BaseModel):
     sql_tasks: list[SQLTask] = Field(default_factory=list, description="SQL任务列表")
     loaded_files: list[str] = Field(default_factory=list, description="已加载的文件")
     extract_time: datetime = Field(default_factory=datetime.now, description="提取时间")
+
+
+class BiReportSubReport(BaseModel):
+    """
+    BI报表子报表 - 每行Excel数据对应一条记录
+
+    对应数据库 bi_report_sub_reports 表
+    用于维护报表、子报表、数据模型的对应关系
+    """
+    id: int | None = None
+    report_name: str = Field(..., description="报表名称")
+    group_path: str = Field(..., description="报表分组路径")
+    rank: int = Field(default=0, description="排序优先级")
+    create_order: str = Field(default="", description="报表生成次序标识")
+    sub_report_name: str = Field(..., description="子报表名称")
+    bi_model_name: str = Field(..., description="数据模型名称(F_数据模型名称)")
+    status: ReportStatus = Field(default=ReportStatus.ACTIVE, description="报表状态")
+    created_at: datetime | None = Field(default=None, description="创建时间")
+    updated_at: datetime | None = Field(default=None, description="更新时间")
+
+    class Config:
+        from_attributes = True
+
+
+class BiModelMapping(BaseModel):
+    """
+    数据模型映射 - 记录数据模型到物理表的对应关系
+
+    对应数据库 bi_model_mappings 表
+    """
+    id: int | None = None
+    bi_model_name: str = Field(..., description="数据模型名称")
+    physical_table: str = Field(..., description="物理表名称 (库名.表名)")
+    catalog: str = Field(default="", description="数据库目录")
+    db: str = Field(default="", description="数据库名")
+    table_name: str = Field(..., description="表名")
+    sql_text: str = Field(default="", description="模型查询SQL")
+    source_file: str | None = Field(default=None, description="来源文件")
+    created_at: datetime | None = Field(default=None, description="创建时间")
+
+    class Config:
+        from_attributes = True

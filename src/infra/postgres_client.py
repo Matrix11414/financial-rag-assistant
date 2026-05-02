@@ -129,10 +129,60 @@ class PostgresClient:
         );
         """
 
+        create_bi_report_sub_reports_sql = """
+        CREATE TABLE IF NOT EXISTS bi_report_sub_reports (
+            id SERIAL PRIMARY KEY,
+            report_name VARCHAR(255) NOT NULL,
+            group_path VARCHAR(500) NOT NULL,
+            rank INTEGER DEFAULT 0,
+            create_order VARCHAR(100) DEFAULT '',
+            sub_report_name VARCHAR(255) NOT NULL,
+            bi_model_name VARCHAR(255) NOT NULL,
+            status VARCHAR(50) DEFAULT 'active',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(report_name, sub_report_name, bi_model_name)
+        );
+        """
+
+        create_bi_model_mappings_sql = """
+        CREATE TABLE IF NOT EXISTS bi_model_mappings (
+            id SERIAL PRIMARY KEY,
+            bi_model_name VARCHAR(255) NOT NULL UNIQUE,
+            physical_table VARCHAR(500) NOT NULL,
+            catalog VARCHAR(100) DEFAULT '',
+            db VARCHAR(100) DEFAULT '',
+            table_name VARCHAR(255) NOT NULL,
+            sql_text TEXT DEFAULT '',
+            source_file VARCHAR(500),
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+
+        create_audit_logs_sql = """
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            id SERIAL PRIMARY KEY,
+            user_id VARCHAR(100) DEFAULT 'anonymous',
+            session_id VARCHAR(100) DEFAULT '',
+            question TEXT NOT NULL,
+            route VARCHAR(50) NOT NULL,
+            confidence FLOAT DEFAULT 0.0,
+            sources_count INTEGER DEFAULT 0,
+            answer_preview TEXT,
+            duration_ms INTEGER DEFAULT 0,
+            ip_address VARCHAR(50) DEFAULT '',
+            user_agent TEXT DEFAULT '',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+
         with self.get_cursor() as cursor:
             cursor.execute(create_reports_sql)
             cursor.execute(create_sql_tasks_sql)
             cursor.execute(create_bi_models_sql)
+            cursor.execute(create_bi_report_sub_reports_sql)
+            cursor.execute(create_bi_model_mappings_sql)
+            cursor.execute(create_audit_logs_sql)
 
     def insert_report(self, report: Report) -> int:
         """
@@ -507,6 +557,184 @@ class PostgresClient:
         row_dict['tables'] = [ParsedTable(**t) for t in (row_dict['tables'] or [])]
 
         return BiModel(**row_dict)
+
+    def upsert_bi_report_sub_report(self, sub_report) -> int:
+        """
+        插入或更新BI报表子报表
+
+        Args:
+            sub_report: BiReportSubReport模型实例
+
+        Returns:
+            记录ID
+        """
+        sql = """
+        INSERT INTO bi_report_sub_reports (report_name, group_path, rank, create_order, sub_report_name, bi_model_name, status)
+        VALUES (%(report_name)s, %(group_path)s, %(rank)s, %(create_order)s, %(sub_report_name)s, %(bi_model_name)s, %(status)s)
+        ON CONFLICT (report_name, sub_report_name, bi_model_name) DO UPDATE SET
+            group_path = EXCLUDED.group_path,
+            rank = EXCLUDED.rank,
+            create_order = EXCLUDED.create_order,
+            status = EXCLUDED.status,
+            updated_at = CURRENT_TIMESTAMP
+        RETURNING id;
+        """
+        params = {
+            'report_name': sub_report.report_name,
+            'group_path': sub_report.group_path,
+            'rank': sub_report.rank,
+            'create_order': sub_report.create_order,
+            'sub_report_name': sub_report.sub_report_name,
+            'bi_model_name': sub_report.bi_model_name,
+            'status': sub_report.status.value if hasattr(sub_report.status, 'value') else sub_report.status,
+        }
+        with self.get_cursor() as cursor:
+            cursor.execute(sql, params)
+            result = cursor.fetchone()
+            return result['id']
+
+    def get_all_bi_report_sub_reports(self) -> list:
+        """
+        获取所有BI报表子报表
+
+        Returns:
+            BiReportSubReport列表
+        """
+        from ..domain.models import BiReportSubReport
+        sql = "SELECT * FROM bi_report_sub_reports ORDER BY group_path, rank;"
+        with self.get_cursor(commit=False) as cursor:
+            cursor.execute(sql)
+            rows = cursor.fetchall()
+            return [self._row_to_bi_report_sub_report(row) for row in rows]
+
+    def _row_to_bi_report_sub_report(self, row: dict):
+        """将数据库行转换为BiReportSubReport模型"""
+        from ..domain.models import BiReportSubReport, ReportStatus
+        row_dict = dict(row)
+        if isinstance(row_dict.get('status'), str):
+            row_dict['status'] = ReportStatus(row_dict['status'])
+        return BiReportSubReport(**row_dict)
+
+    def upsert_bi_model_mapping(self, mapping) -> int:
+        """
+        插入或更新数据模型映射
+
+        Args:
+            mapping: BiModelMapping模型实例
+
+        Returns:
+            记录ID
+        """
+        sql = """
+        INSERT INTO bi_model_mappings (bi_model_name, physical_table, catalog, db, table_name, sql_text, source_file)
+        VALUES (%(bi_model_name)s, %(physical_table)s, %(catalog)s, %(db)s, %(table_name)s, %(sql_text)s, %(source_file)s)
+        ON CONFLICT (bi_model_name) DO UPDATE SET
+            physical_table = EXCLUDED.physical_table,
+            catalog = EXCLUDED.catalog,
+            db = EXCLUDED.db,
+            table_name = EXCLUDED.table_name,
+            sql_text = EXCLUDED.sql_text,
+            source_file = EXCLUDED.source_file
+        RETURNING id;
+        """
+        params = {
+            'bi_model_name': mapping.bi_model_name,
+            'physical_table': mapping.physical_table,
+            'catalog': mapping.catalog,
+            'db': mapping.db,
+            'table_name': mapping.table_name,
+            'sql_text': mapping.sql_text,
+            'source_file': mapping.source_file,
+        }
+        with self.get_cursor() as cursor:
+            cursor.execute(sql, params)
+            result = cursor.fetchone()
+            return result['id']
+
+    def get_all_bi_model_mappings(self) -> list:
+        """
+        获取所有数据模型映射
+
+        Returns:
+            BiModelMapping列表
+        """
+        from ..domain.models import BiModelMapping
+        sql = "SELECT * FROM bi_model_mappings ORDER BY bi_model_name;"
+        with self.get_cursor(commit=False) as cursor:
+            cursor.execute(sql)
+            rows = cursor.fetchall()
+            return [self._row_to_bi_model_mapping(row) for row in rows]
+
+    def _row_to_bi_model_mapping(self, row: dict):
+        """将数据库行转换为BiModelMapping模型"""
+        from ..domain.models import BiModelMapping
+        return BiModelMapping(**dict(row))
+
+    def get_bi_model_mapping_by_name(self, bi_model_name: str):
+        """根据数据模型名称获取映射"""
+        from ..domain.models import BiModelMapping
+        sql = "SELECT * FROM bi_model_mappings WHERE bi_model_name = %s;"
+        with self.get_cursor(commit=False) as cursor:
+            cursor.execute(sql, (bi_model_name,))
+            row = cursor.fetchone()
+            return self._row_to_bi_model_mapping(row) if row else None
+
+    def insert_audit_log(
+        self,
+        question: str,
+        route: str,
+        confidence: float,
+        sources_count: int,
+        answer_preview: str | None,
+        duration_ms: int,
+        user_id: str = "anonymous",
+        session_id: str = "",
+        ip_address: str = "",
+        user_agent: str = ""
+    ) -> int:
+        """
+        插入审计日志记录
+
+        Args:
+            question: 用户问题
+            route: 检索路由 (neo4j/milvus/hybrid)
+            confidence: 路由置信度
+            sources_count: 检索到的来源数量
+            answer_preview: 回答预览（前200字符）
+            duration_ms: 查询耗时（毫秒）
+            user_id: 用户ID
+            session_id: 会话ID
+            ip_address: IP地址
+            user_agent: User-Agent
+
+        Returns:
+            新记录的ID
+        """
+        sql = """
+        INSERT INTO audit_logs (
+            user_id, session_id, question, route, confidence,
+            sources_count, answer_preview, duration_ms, ip_address, user_agent
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        RETURNING id;
+        """
+        params = (
+            user_id,
+            session_id,
+            question,
+            route,
+            confidence,
+            sources_count,
+            answer_preview[:200] if answer_preview else None,
+            duration_ms,
+            ip_address,
+            user_agent
+        )
+
+        with self.get_cursor() as cursor:
+            cursor.execute(sql, params)
+            result = cursor.fetchone()
+            return result['id']
 
     def close(self) -> None:
         """关闭数据库连接"""

@@ -2,9 +2,13 @@
 命令行工具 - 提供数据摄入和管理功能
 """
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from dotenv import load_dotenv
+load_dotenv()
 
 import click
 
@@ -21,6 +25,7 @@ from ..domain.models import (
 )
 from ..infra.postgres_client import PostgresClient
 from ..knowledge_graph import Neo4jClient, Neo4jWriter
+from ..vector_store import ChromaClient, Embedder
 
 
 class AppContext:
@@ -48,6 +53,12 @@ def ingest():
 @cli.group()
 def kg():
     """知识图谱命令组"""
+    pass
+
+
+@cli.group()
+def vector():
+    """向量存储命令组"""
     pass
 
 
@@ -335,6 +346,228 @@ def _detect_sql_type(sql_text: str) -> SQLTaskType:
         return SQLTaskType.CREATE_TABLE
     else:
         return SQLTaskType.OTHER
+
+
+@vector.command()
+@click.option('--persist-dir', default='./storage/chroma', help='Chroma持久化目录')
+@click.option('--collection', default='financial_documents', help='Collection名称')
+@click.option('--docs-root', default='./storage/raw_documents', help='文档根目录')
+@click.option('--backend', default='jina', type=click.Choice(['jina', 'siliconflow', 'deepseek', 'local']), help='Embedding后端')
+@click.option('--api-key', default=None, help='API密钥')
+@click.option('--clear', is_flag=True, help='清空现有向量数据')
+def embed(persist_dir: str, collection: str, docs_root: str, backend: str, api_key: str | None, clear: bool):
+    """将文档向量化并存储到Chroma"""
+    import os
+
+    click.echo(f"开始向量化文档...")
+    click.echo(f"后端: {backend}")
+    click.echo(f"Collection: {collection}")
+
+    if not api_key:
+        api_key = os.environ.get(f"{backend.upper()}_API_KEY", "")
+
+    try:
+        embedder = Embedder(backend=backend, api_key=api_key)
+        click.echo(f"Embedding模型: {embedder.model}")
+
+        chroma_client = ChromaClient(persist_dir, collection)
+
+        if clear:
+            try:
+                chroma_client.delete_collection()
+                click.echo("已清空现有向量数据")
+            except Exception:
+                pass
+
+        collection = chroma_client.get_collection()
+        click.echo(f"Chroma Collection: {collection.name}, 当前文档数: {collection.count()}")
+
+        from ..ingestion.documents import MarkdownLoader, ExcelLoader
+        from ..ingestion.documents.chunker import TextChunker
+
+        md_loader = MarkdownLoader(docs_root)
+        excel_loader = ExcelLoader(docs_root)
+        chunker = TextChunker(chunk_size=500, chunk_overlap=50)
+
+        all_chunks = []
+
+        click.echo("\n加载Markdown文档...")
+        md_docs = md_loader.load_all()
+        click.echo(f"  加载了 {len(md_docs)} 个Markdown文件")
+
+        for doc in md_docs:
+            metadata = doc.get("metadata", {})
+            for chunk in doc.get("chunks", []):
+                heading = chunk.get("heading", "")
+                content = chunk.get("content", "")
+
+                if heading and content:
+                    text = f"{heading}\n\n{content}"
+                else:
+                    text = content
+
+                if len(text) < 20:
+                    continue
+
+                chunk_metadata = {
+                    "file_path": doc.get("file_path", ""),
+                    "file_name": doc.get("file_name", ""),
+                    "doc_type": metadata.get("doc_type", "unknown"),
+                    "access_level": metadata.get("access_level", "internal"),
+                    "report_id": metadata.get("report_id", ""),
+                    "heading": heading,
+                    "char_count": chunk.get("char_count", 0)
+                }
+
+                all_chunks.append((text, chunk_metadata))
+
+        click.echo("\n加载Excel指标库...")
+        excel_data = excel_loader.load_all()
+        click.echo(f"  加载了 {len(excel_data)} 条指标数据")
+
+        for item in excel_data:
+            text = item.get("text", "")
+            if len(text) < 20:
+                continue
+
+            chunk_metadata = {
+                "source": item.get("source", ""),
+                "doc_type": "kpi_library",
+                "access_level": "external",
+                "kpi_code": item.get("kpi_code", ""),
+                "kpi_name": item.get("kpi_name", ""),
+            }
+
+            all_chunks.append((text, chunk_metadata))
+
+        if not all_chunks:
+            click.echo("错误: 没有找到可向量化文档", err=True)
+            return
+
+        click.echo(f"\n总计 {len(all_chunks)} 个文档块待向量化")
+
+        batch_size = 10
+        ids = []
+        documents = []
+        embeddings = []
+        metadatas = []
+
+        for i, (text, metadata) in enumerate(all_chunks):
+            if i % batch_size == 0:
+                click.echo(f"  处理进度: {i}/{len(all_chunks)}")
+
+            try:
+                embedding = embedder.embed_single(text)
+            except Exception as e:
+                click.echo(f"  [警告] 向量化失败: {text[:50]}... 错误: {e}")
+                continue
+
+            chunk_id = f"chunk_{i:05d}"
+            ids.append(chunk_id)
+            documents.append(text)
+            embeddings.append(embedding)
+            metadatas.append(metadata)
+
+        if ids:
+            click.echo(f"\n写入向量库 {len(ids)} 个文档块...")
+            chroma_client.add_documents(ids, documents, embeddings, metadatas)
+
+            final_count = chroma_client.count()
+            click.echo(f"\n向量化完成!")
+            click.echo(f"  Collection: {collection}")
+            click.echo(f"  文档总数: {final_count}")
+        else:
+            click.echo("\n没有文档块成功向量化")
+
+    except Exception as e:
+        click.echo(f"错误: {e}", err=True)
+        import traceback
+        traceback.print_exc()
+
+
+@vector.command()
+@click.option('--persist-dir', default='./storage/chroma', help='Chroma持久化目录')
+@click.option('--collection', default='financial_documents', help='Collection名称')
+@click.option('--query', '-q', required=True, help='搜索查询')
+@click.option('--n-results', default=5, type=int, help='返回结果数')
+@click.option('--access-level', default=None, help='按access_level过滤')
+@click.option('--backend', default='jina', type=click.Choice(['jina', 'siliconflow', 'deepseek', 'local']), help='Embedding后端')
+@click.option('--api-key', default=None, help='API密钥')
+def search(persist_dir: str, collection: str, query: str, n_results: int, access_level: str | None, backend: str, api_key: str | None):
+    """语义搜索文档"""
+    import os
+
+    click.echo(f"搜索: {query}")
+
+    if not api_key:
+        api_key = os.environ.get(f"{backend.upper()}_API_KEY", "")
+
+    try:
+        embedder = Embedder(backend=backend, api_key=api_key)
+        chroma_client = ChromaClient(persist_dir, collection)
+
+        click.echo(f"生成查询向量...")
+        query_embedding = embedder.embed_single(query)
+
+        filters = {}
+        if access_level:
+            filters["access_level"] = access_level
+
+        click.echo(f"执行向量搜索...")
+        results = chroma_client.query(
+            query_embedding=query_embedding,
+            n_results=n_results,
+            where=filters if filters else None
+        )
+
+        if not results or not results.get("ids"):
+            click.echo("没有找到相关结果")
+            return
+
+        click.echo(f"\n找到 {len(results['ids'][0])} 条结果:\n")
+
+        for i, (doc_id, doc, metadata, distance) in enumerate(zip(
+            results["ids"][0],
+            results["documents"][0],
+            results["metadatas"][0],
+            results["distances"][0]
+        )):
+            score = 1 - distance if distance is not None else 0
+            click.echo(f"--- 结果 {i+1} (相似度: {score:.3f}) ---")
+
+            if metadata.get("heading"):
+                click.echo(f"标题: {metadata['heading']}")
+
+            if metadata.get("file_name"):
+                click.echo(f"来源: {metadata['file_name']}")
+
+            if metadata.get("kpi_name"):
+                click.echo(f"指标: {metadata['kpi_name']}")
+
+            preview = doc[:200] + "..." if len(doc) > 200 else doc
+            click.echo(f"内容: {preview}\n")
+
+    except Exception as e:
+        click.echo(f"错误: {e}", err=True)
+        import traceback
+        traceback.print_exc()
+
+
+@vector.command()
+@click.option('--persist-dir', default='./storage/chroma', help='Chroma持久化目录')
+@click.option('--collection', default='financial_documents', help='Collection名称')
+def stats(persist_dir: str, collection: str):
+    """查看向量库统计信息"""
+    try:
+        chroma_client = ChromaClient(persist_dir, collection)
+        collection = chroma_client.get_collection()
+
+        click.echo(f"Chroma向量库统计:")
+        click.echo(f"  Collection: {collection.name}")
+        click.echo(f"  文档总数: {collection.count()}")
+
+    except Exception as e:
+        click.echo(f"错误: {e}", err=True)
 
 
 if __name__ == '__main__':

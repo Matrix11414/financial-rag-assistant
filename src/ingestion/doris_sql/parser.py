@@ -89,7 +89,7 @@ class SQLParser:
 
     def extract_tables(self) -> list[dict[str, Any]]:
         """
-        提取FROM和JOIN的物理表
+        提取FROM和JOIN的物理表（排除CTE）
 
         Returns:
             表列表，每项包含:
@@ -101,22 +101,23 @@ class SQLParser:
         """
         tables = []
         seen = set()
+        cte_names = set(self._ctes.keys())
 
         for node in self._parsed.walk():
             if isinstance(node, exp.From):
-                # 处理FROM子句
                 table_source = node.this
                 table_info = self._extract_single_table(table_source)
                 if table_info and table_info['table'] not in seen:
-                    tables.append(table_info)
-                    seen.add(table_info['table'])
+                    if table_info['table'] not in cte_names:
+                        tables.append(table_info)
+                        seen.add(table_info['table'])
             elif isinstance(node, exp.Join):
-                # 处理JOIN子句
                 table_source = node.this
                 table_info = self._extract_single_table(table_source)
                 if table_info and table_info['table'] not in seen:
-                    tables.append(table_info)
-                    seen.add(table_info['table'])
+                    if table_info['table'] not in cte_names:
+                        tables.append(table_info)
+                        seen.add(table_info['table'])
 
         return tables
 
